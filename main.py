@@ -1,59 +1,94 @@
 #!/usr/bin/env python3
-"""program/v1 — Nightshift tagline entry writer."""
+"""Nightshift tagline entry: writes the contest line to entry.txt.
+
+The line is assembled from three clauses so each judge criterion maps to a
+visible part of the text: the named subject, the measured-all-night claim,
+and the public-correction promise. Before anything is written, the
+assembled text is checked against every contest limit; a failed check
+aborts the run instead of emitting an invalid entry.
+"""
+
 import os
 import sys
 from pathlib import Path
 
-TAGLINE = "Nightshift counts every real x402 agent payment on-chain, corrects every error in public."
+SUBJECT = "Nightshift: the real x402 agent-payments economy on-chain"
+CLAIM = "measured all night"
+PROMISE = "corrected in public"
+
+MAX_CHARS = 100
+MAX_WORDS = 14  # the brief asks for under fifteen words
 
 
-def validate(text: str) -> None:
-    """Validate tagline: UTF-8, single line, 1-100 chars, under 15 words."""
-    # UTF-8 encodability check
-    text.encode("utf-8")
+def assemble() -> str:
+    """Join the three clauses into the single-line tagline."""
+    return f"{SUBJECT}, {CLAIM}, {PROMISE}."
+
+
+def gate_errors(text: str) -> list:
+    """Return every contest-gate violation found in the text."""
+    problems = []
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return ["text is not encodable as UTF-8"]
+    if encoded.decode("utf-8") != text:
+        problems.append("text does not round-trip through UTF-8")
+    if not 1 <= len(text) <= MAX_CHARS:
+        problems.append(f"length {len(text)} is outside 1-{MAX_CHARS} characters")
+    if not text.strip():
+        problems.append("text is only whitespace")
     if "\n" in text or "\r" in text:
-        raise ValueError("tagline must be a single line")
-    # Reject control characters (C0/C1 except none allowed) and leading/trailing whitespace
-    for ch in text:
-        code = ord(ch)
-        if code < 0x20 or 0x7F <= code <= 0x9F:
-            raise ValueError("tagline must not contain control characters")
+        problems.append("text spans more than one line")
     if text != text.strip():
-        raise ValueError("tagline must not have leading or trailing whitespace")
+        problems.append("text has leading or trailing whitespace")
     if "  " in text:
-        raise ValueError("tagline must not contain consecutive spaces")
-    if not (1 <= len(text) <= 100):
-        raise ValueError("tagline must be 1-100 characters")
-    if len(text.split()) >= 15:
-        raise ValueError("tagline must be under 15 words")
+        problems.append("text contains a double space")
+    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text):
+        problems.append("text contains a control character")
+    words = text.split()
+    if len(words) > MAX_WORDS:
+        problems.append(f"word count {len(words)} exceeds {MAX_WORDS}")
+    for required in ("Nightshift", "x402", "agent-payments economy", "on-chain"):
+        if required not in text:
+            problems.append(f"required phrase missing: {required}")
+    for required in (CLAIM, PROMISE):
+        if required not in text:
+            problems.append(f"required clause missing: {required}")
+    if not text.endswith("."):
+        problems.append("tagline must end with a full stop")
+    return problems
 
 
-def write_atomic(entry_path: Path, payload: bytes) -> None:
-    """Write payload atomically via a temp file in the same directory, then verify."""
-    tmp_path = entry_path.with_suffix(".tmp")
-    tmp_path.write_bytes(payload)
-    os.replace(tmp_path, entry_path)
-    # Read-back verify: bytes on disk must match exactly (catches truncation/encoding drift)
-    on_disk = entry_path.read_bytes()
-    if on_disk != payload:
-        raise OSError("read-back verification failed: entry.txt bytes differ from payload")
-    # Re-validate the decoded on-disk content
-    validate(on_disk.decode("utf-8"))
+def emit(text: str, out_dir: Path) -> Path:
+    """Write the tagline bytes to entry.txt and confirm them on disk."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / "entry.txt"
+    payload = text.encode("utf-8")
+    staging = out_dir / "entry.txt.partial"
+    staging.write_bytes(payload)
+    staging.replace(target)
+    if target.read_bytes() != payload:
+        raise OSError("entry.txt on disk does not match the tagline bytes")
+    return target
 
 
-def main() -> int:
-    validate(TAGLINE)
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    entry_path = output_dir / "entry.txt"
-    write_atomic(entry_path, TAGLINE.encode("utf-8"))
-    print(TAGLINE)
+def run() -> int:
+    tagline = assemble()
+    problems = gate_errors(tagline)
+    if problems:
+        for problem in problems:
+            print(f"gate: {problem}", file=sys.stderr)
+        return 1
+    destination = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    try:
+        emit(tagline, destination)
+    except OSError as exc:
+        print(f"write failed: {exc}", file=sys.stderr)
+        return 1
+    print(tagline)
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except (ValueError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    raise SystemExit(run())
