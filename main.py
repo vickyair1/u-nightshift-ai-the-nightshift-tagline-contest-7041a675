@@ -1,109 +1,167 @@
-"""The Nightshift Tagline Contest.
+#!/usr/bin/env python3
+"""Nightshift tagline entry (program/v1).
 
-Writes one tagline to entry.txt under MAKEFUN_OUTPUT_DIR
-(default /output), prints it to stdout, and validates it first
-against the kit gate and brief: UTF-8 text of 1-100 characters,
-not only whitespace, one line, under fifteen words, with no
-trailing newline in the written file.
+Writes the Nightshift tagline to ``entry.txt`` under ``MAKEFUN_OUTPUT_DIR``
+(default ``/output``) and prints it to stdout.
+
+The file contains exactly the tagline bytes with no trailing newline.
+Validation runs before any write, the write itself is atomic, and the
+result is read back and hash-verified before success is reported.
 """
 
+import hashlib
 import os
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
+TAGLINE = "Nightshift counts every real x402 agent payment on-chain, corrects every error in public."
+EXPECTED_SHA256 = "4394a8a9f23a9a96b4670045d110c5043ca919efc473a0173cdea2fd39103e2d"
 
-def build_tagline() -> str:
-    # Clause 1 names what Nightshift measures and makes the
-    # checkable claim: every real x402 agent payment, counted
-    # on-chain. Clause 2 carries the honesty angle with the
-    # same scope: every error, corrected in public. The
-    # counts/corrects alliteration and every/every anaphora
-    # are the repeatable turn.
-    measured = "Nightshift counts every real x402 agent payment on-chain"
-    corrected = "corrects every error in public"
-    return f"{measured}, {corrected}."
+MIN_CHARS = 1
+MAX_CHARS = 100
+MAX_WORDS_EXCLUSIVE = 15  # tagline must be *under* 15 words
 
 
-def validate(tagline: str) -> None:
-    if not isinstance(tagline, str):
-        raise ValueError(f"tagline must be str, got {type(tagline).__name__}")
-    if not tagline.strip():
-        raise ValueError("tagline is empty or only whitespace")
-    if tagline != tagline.strip():
-        raise ValueError("tagline must not have leading or trailing whitespace")
-    if not 1 <= len(tagline) <= 100:
-        raise ValueError(f"tagline must be 1-100 characters, got {len(tagline)}")
-    # UTF-8 round-trip, strict: reject surrogates, a BOM, and any
-    # byte sequence that does not decode back to the same text.
+class TaglineError(ValueError):
+    """Raised when the tagline fails validation."""
+
+
+def validate(text: str) -> bytes:
+    """Validate *text* and return its UTF-8 bytes.
+
+    Gates, in order:
+      * strict UTF-8 encodability (rejects lone surrogates etc.)
+      * no control/format characters, no line separators
+      * whitespace discipline: only single U+0020 spaces, none leading,
+        trailing, or doubled
+      * length 1-100 characters
+      * word count 1-14 (under 15 words)
+    """
+    if not isinstance(text, str):
+        raise TaglineError(f"tagline must be str, got {type(text).__name__}")
+
     try:
-        encoded = tagline.encode("utf-8", errors="strict")
+        raw = text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
-        raise ValueError(f"tagline is not encodable as UTF-8: {exc}") from exc
-    if encoded.startswith(b"\xef\xbb\xbf"):
-        raise ValueError("tagline must not start with a UTF-8 BOM")
-    if encoded.decode("utf-8", errors="strict") != tagline:
-        raise ValueError("tagline does not round-trip through UTF-8")
-    if len(encoded) != len(tagline.encode("utf-8")):
-        raise ValueError("tagline byte length is inconsistent")
-    # Single-line enforcement, strengthened: no line breaks, tabs,
-    # control/format characters, or runs of multiple spaces.
-    if "\n" in tagline or "\r" in tagline:
-        raise ValueError("tagline must be one line")
-    if "\t" in tagline or "  " in tagline:
-        raise ValueError("tagline must use single spaces only")
-    for char in tagline:
-        if unicodedata.category(char) in ("Cc", "Cf", "Cs"):
-            raise ValueError(f"tagline contains control/format character U+{ord(char):04X}")
-    if tagline.endswith("\n"):
-        raise ValueError("tagline must not end with a newline")
-    # Explicit word-count gate: at least one word, strictly under 15.
-    words = tagline.split()
-    if not 1 <= len(words) < 15:
-        raise ValueError(f"tagline must be 1-14 words, got {len(words)}")
-    if " ".join(words) != tagline:
-        raise ValueError("tagline words must be separated by single spaces")
-    # One sentence: exactly one terminal period, at the end.
-    if not tagline.endswith(".") or tagline.count(".") != 1:
-        raise ValueError("tagline must be one sentence ending with a single period")
-    lowered = tagline.lower()
-    for token in ("nightshift", "x402", "on-chain", "public"):
-        if token not in lowered:
-            raise ValueError(f"tagline must name {token!r}")
+        raise TaglineError(f"tagline is not encodable as UTF-8: {exc}") from exc
+    # Strict decode round-trip: catches anything encode let through.
+    try:
+        if raw.decode("utf-8", errors="strict") != text:
+            raise TaglineError("tagline does not round-trip through UTF-8")
+    except UnicodeDecodeError as exc:
+        raise TaglineError(f"tagline is not valid UTF-8: {exc}") from exc
+
+    if text == "":
+        raise TaglineError("tagline is empty")
+
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category in ("Cc", "Cf"):
+            raise TaglineError(
+                f"tagline contains forbidden control/format character U+{ord(ch):04X}"
+            )
+        if ch in ("\u2028", "\u2029", "\u0085"):
+            raise TaglineError(
+                f"tagline contains line separator U+{ord(ch):04X}; must be a single line"
+            )
+        if ch.isspace() and ch != " ":
+            raise TaglineError(
+                f"tagline contains non-space whitespace U+{ord(ch):04X}; only single spaces allowed"
+            )
+
+    if text != text.strip(" "):
+        raise TaglineError("tagline has leading or trailing whitespace")
+    if "  " in text:
+        raise TaglineError("tagline contains consecutive spaces")
+
+    n_chars = len(text)
+    if not (MIN_CHARS <= n_chars <= MAX_CHARS):
+        raise TaglineError(
+            f"tagline length {n_chars} chars out of range {MIN_CHARS}-{MAX_CHARS}"
+        )
+
+    words = text.split(" ")
+    if any(word == "" for word in words):
+        raise TaglineError("tagline contains an empty word (bad spacing)")
+    if not (1 <= len(words) < MAX_WORDS_EXCLUSIVE):
+        raise TaglineError(
+            f"tagline has {len(words)} words; must be under {MAX_WORDS_EXCLUSIVE} words"
+        )
+
+    return raw
+
+
+def atomic_write(dest: Path, raw: bytes) -> None:
+    """Write *raw* to *dest* atomically (temp file + fsync + rename)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest.parent), prefix=".entry-", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    # Best-effort directory fsync so the rename itself is durable.
+    try:
+        dir_fd = os.open(str(dest.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def verify_readback(dest: Path, expected_raw: bytes) -> None:
+    """Read *dest* back and prove it holds exactly the validated bytes."""
+    actual = dest.read_bytes()
+    if actual != expected_raw:
+        raise TaglineError(
+            f"read-back mismatch: file has {len(actual)} bytes, expected {len(expected_raw)}"
+        )
+    if actual.endswith(b"\n") or actual.endswith(b"\r"):
+        raise TaglineError("read-back failed: entry.txt has a trailing newline")
+    digest = hashlib.sha256(actual).hexdigest()
+    if digest != EXPECTED_SHA256:
+        raise TaglineError(
+            f"read-back sha256 {digest} != expected {EXPECTED_SHA256}"
+        )
+    # Re-validate the decoded file content, not just the in-memory string.
+    validate(actual.decode("utf-8", errors="strict"))
 
 
 def main() -> int:
-    # Clear error path: validation failures exit 1 and I/O or
-    # read-back verification failures exit 2, both with a single
-    # diagnostic line on stderr and nothing written to stdout.
-    try:
-        tagline = build_tagline()
-        validate(tagline)
-    except ValueError as exc:
-        sys.stderr.write(f"error: invalid tagline: {exc}\n")
-        return 1
+    out_dir_env = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if out_dir_env == "":
+        print("error: MAKEFUN_OUTPUT_DIR is set but empty", file=sys.stderr)
+        return 2
+    dest = Path(out_dir_env) / "entry.txt"
 
-    encoded = tagline.encode("utf-8")
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    entry_path = output_dir / "entry.txt"
-    tmp_path = output_dir / "entry.txt.tmp"
     try:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        # Atomic write: a crash mid-write can never leave a
-        # truncated entry.txt behind.
-        tmp_path.write_bytes(encoded)
-        os.replace(tmp_path, entry_path)
-        # Read-back verification: the file on disk must be
-        # byte-identical to the validated tagline, with no
-        # trailing newline added by the write path.
-        if entry_path.read_bytes() != encoded:
-            sys.stderr.write("error: entry.txt read-back does not match tagline\n")
-            return 2
-    except OSError as exc:
-        sys.stderr.write(f"error: cannot write entry.txt: {exc}\n")
+        raw = validate(TAGLINE)
+    except TaglineError as exc:
+        print(f"error: tagline validation failed: {exc}", file=sys.stderr)
         return 2
 
-    sys.stdout.write(tagline + "\n")
+    try:
+        atomic_write(dest, raw)
+        verify_readback(dest, raw)
+    except TaglineError as exc:
+        print(f"error: output verification failed: {exc}", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        print(f"error: could not write {dest}: {exc}", file=sys.stderr)
+        return 1
+
+    print(TAGLINE)
     return 0
 
 
